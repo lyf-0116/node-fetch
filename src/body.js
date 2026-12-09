@@ -75,7 +75,12 @@ export default class Body {
 			stream,
 			boundary,
 			disturbed: false,
-			error: null
+			error: null,
+			// Cached bytes of the first successful consumption so the same
+			// response can be read again (e.g. render + tracking) and every
+			// reader observes byte-identical content.
+			cachedBuffer: null,
+			consumePromise: null
 		};
 		this.size = size;
 
@@ -187,21 +192,56 @@ Object.defineProperties(Body.prototype, {
 /**
  * Consume and convert an entire Body to a Buffer.
  *
+ * The first consumption drains the underlying stream and caches the
+ * resulting bytes. Subsequent consumptions of the same Body replay that
+ * cache, so reading one response multiple times (render, tracking, ...)
+ * always yields the exact same bytes instead of an empty/used body.
+ * Concurrent consumers coalesce onto the same in-flight consumption.
+ *
  * Ref: https://fetch.spec.whatwg.org/#concept-body-consume-body
  *
- * @return Promise
+ * @return Promise<Buffer>
  */
 async function consumeBody(data) {
-	if (data[INTERNALS].disturbed) {
+	const internals = data[INTERNALS];
+
+	if (internals.cachedBuffer !== null) {
+		return internals.cachedBuffer;
+	}
+
+	if (internals.consumePromise !== null) {
+		return internals.consumePromise;
+	}
+
+	if (internals.disturbed) {
 		throw new TypeError(`body used already for: ${data.url}`);
 	}
 
-	data[INTERNALS].disturbed = true;
+	internals.disturbed = true;
 
-	if (data[INTERNALS].error) {
-		throw data[INTERNALS].error;
+	if (internals.error) {
+		throw internals.error;
 	}
 
+	const consumption = consumeBodyStream(data);
+	internals.consumePromise = consumption;
+
+	try {
+		const buffer = await consumption;
+		internals.cachedBuffer = buffer;
+		return buffer;
+	} finally {
+		internals.consumePromise = null;
+	}
+}
+
+/**
+ * Drain a Body's underlying stream into a single Buffer.
+ *
+ * @param   {Body} data  Body instance
+ * @return  {Promise<Buffer>}
+ */
+async function consumeBodyStream(data) {
 	const {body} = data;
 
 	// Body is null
@@ -245,9 +285,9 @@ async function consumeBody(data) {
 		} catch (error) {
 			throw new FetchError(`Could not create Buffer from response body for ${data.url}: ${error.message}`, 'system', error);
 		}
-	} else {
-		throw new FetchError(`Premature close of server response while trying to fetch ${data.url}`);
 	}
+
+	throw new FetchError(`Premature close of server response while trying to fetch ${data.url}`);
 }
 
 /**

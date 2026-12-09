@@ -1769,13 +1769,23 @@ describe('node-fetch', () => {
 		await res.arrayBuffer();
 	});
 
-	it('should reject decoding body twice', async () => {
+	it('should return byte-identical content when decoding body twice', async () => {
 		const url = `${base}plain`;
 		const res = await fetch(url);
 		expect(res.headers.get('content-type')).to.equal('text/plain');
-		await res.text();
+		const first = await res.text();
 		expect(res.bodyUsed).to.be.true;
-		return expect(res.text()).to.eventually.be.rejectedWith(Error);
+		const second = await res.text();
+		expect(second).to.equal(first);
+		expect(second).to.equal('text');
+	});
+
+	it('should return byte-identical content for concurrent body reads', async () => {
+		const url = `${base}plain`;
+		const res = await fetch(url);
+		const [first, second] = await Promise.all([res.text(), res.text()]);
+		expect(second).to.equal(first);
+		expect(first).to.equal('text');
 	});
 
 	it('should support maximum response size, multiple chunk', async () => {

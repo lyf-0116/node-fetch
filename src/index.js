@@ -38,6 +38,33 @@ export {Blob, File, fileFromSync, fileFrom, blobFromSync, blobFrom};
 
 const supportedSchemas = new Set(['data:', 'http:', 'https:']);
 
+// Marks a Request that represents one hop inside a single redirect chain,
+// so the top-level fetch entry can give every new attempt (including a
+// retry that reuses the previous round's Request) a fresh redirect budget.
+const REDIRECT_HOP = Symbol('node-fetch redirect hop');
+
+// Carries the original request origin and its sensitive headers across
+// redirect hops, allowing credentials to be restored when a chain loops
+// back to the original site after crossing a gateway/object-storage host.
+const ORIGIN_CONTEXT = Symbol('node-fetch original origin context');
+
+const SENSITIVE_HEADER_NAMES = ['authorization', 'www-authenticate', 'cookie', 'cookie2'];
+
+const collectSensitiveHeaders = headers => {
+	const sensitive = {};
+	for (const name of SENSITIVE_HEADER_NAMES) {
+		const value = headers.get(name);
+		if (value !== null) {
+			sensitive[name] = value;
+		}
+	}
+
+	return sensitive;
+};
+
+const sameOrigin = (baseURL, targetURL) =>
+	isDomainOrSubdomain(baseURL, targetURL) && isSameProtocol(baseURL, targetURL);
+
 /**
  * Fetch function
  *
@@ -50,6 +77,22 @@ export default async function fetch(url, options_) {
 		// Build request object
 		const request = new Request(url, options_);
 		const {parsedURL, options} = getNodeRequestOptions(request);
+		const isRedirectHop = url instanceof Request && url[REDIRECT_HOP] === true;
+
+		// Redirect counters are scoped to a single fetch attempt. A retry
+		// reusing a Request from the previous round must start counting from
+		// zero instead of immediately hitting the maximum-redirect limit.
+		if (!isRedirectHop) {
+			request.counter = 0;
+		}
+
+		const originContext = isRedirectHop && url[ORIGIN_CONTEXT] ?
+			url[ORIGIN_CONTEXT] :
+			{
+				originUrl: request.url,
+				sensitiveHeaders: collectSensitiveHeaders(request.headers)
+			};
+
 		if (!supportedSchemas.has(parsedURL.protocol)) {
 			throw new TypeError(`node-fetch cannot load ${url}. URL scheme "${parsedURL.protocol.replace(/:$/, '')}" is not supported.`);
 		}
@@ -212,6 +255,17 @@ export default async function fetch(url, options_) {
 							}
 						}
 
+						// When the redirect chain loops back to the original
+						// site (e.g. detail API -> gateway -> object storage ->
+						// original site), restore the credentials captured from
+						// the initial request so the returning request is still
+						// authenticated instead of being treated as logged out.
+						if (sameOrigin(originContext.originUrl, locationURL)) {
+							for (const [name, value] of Object.entries(originContext.sensitiveHeaders)) {
+								requestOptions.headers.set(name, value);
+							}
+						}
+
 						// HTTP-redirect fetch step 9
 						if (response_.statusCode !== 303 && request.body && options_.body instanceof Stream.Readable) {
 							reject(new FetchError('Cannot follow redirect with body being a readable stream', 'unsupported-redirect'));
@@ -233,7 +287,10 @@ export default async function fetch(url, options_) {
 						}
 
 						// HTTP-redirect fetch step 15
-						resolve(fetch(new Request(locationURL, requestOptions)));
+						const nextRequest = new Request(locationURL, requestOptions);
+						Object.defineProperty(nextRequest, REDIRECT_HOP, {value: true});
+						Object.defineProperty(nextRequest, ORIGIN_CONTEXT, {value: originContext});
+						resolve(fetch(nextRequest));
 						finalize();
 						return;
 					}
